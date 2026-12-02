@@ -61,14 +61,24 @@ test("actions, HTTP navigation, lookup and discussion share the saved scope with
     t.mock.method(globalThis, "fetch", async (url, options) => {
         if (String(url).startsWith("http://127.0.0.1:")) return nativeFetch(url, options);
         if (url.endsWith("/release-notes/toc.json")) return new Response("", { status: 404 });
-        if (url.startsWith("https://github.blog/changelog/feed/")) {
-            const page = Number(new URL(url).searchParams.get("paged") || 1);
-            fetchedPages.push(page);
-            const day = 7 - page;
-            return new Response(`<rss><channel><item><title>Page ${page}</title>
-                <link>https://github.blog/changelog/page-${page}</link>
-                <pubDate>2026-01-0${day}T12:00:00Z</pubDate>
+        const date = (page) => `2026-01-0${7 - page}T12:00:00Z`;
+        if (url === "https://blog.github.com/changelog/feed/") {
+            fetchedPages.push(1);
+            return new Response(`<rss><channel><item><title>Page 1</title>
+                <link>https://blog.github.com/changelog/page-1/</link>
+                <pubDate>${date(1)}</pubDate>
                 <description>${articleText}</description></item></channel></rss>`);
+        }
+        if (url === "https://blog.github.com/sitemap-changelog.xml") {
+            return new Response(`<urlset>${[2, 3, 4, 5, 6].map((page) =>
+                `<url><loc>https://blog.github.com/changelog/page-${page}/</loc><lastmod>${date(page)}</lastmod></url>`).join("")}</urlset>`);
+        }
+        const page = url.match(/^https:\/\/blog\.github\.com\/changelog\/page-(\d)\/$/)?.[1];
+        if (page) {
+            fetchedPages.push(Number(page));
+            return new Response(`<html><head><meta property="og:title" content="Page ${page}">
+                <meta property="article:published_time" content="${date(Number(page))}"></head>
+                <body><div class="markdown-body"><p>${articleText}</p></div></body></html>`);
         }
         return new Response("<rss><channel></channel></rss>");
     });
@@ -86,7 +96,7 @@ test("actions, HTTP navigation, lookup and discussion share the saved scope with
     const result = await action("get_unread_for_summary", {
         after: "2026-01-02T00:00:00Z", before: "2026-01-07T00:00:00Z",
     });
-    assert.ok(fetchedPages.includes(6));
+    assert.deepEqual(fetchedPages.sort(), [1, 2, 3, 4, 5, 6], "older posts come from the sitemap, not ignored feed pages");
     assert.equal(result.articles.length, 5);
     assert.equal(result.status, undefined, "scoped results do not expose unread-backlog counts");
     assert.equal(result.feedErrors[0].source, "Azure DevOps Release Notes");

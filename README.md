@@ -1,6 +1,6 @@
 # GitHub Changelog Canvas
 
-A light-mode reader for the [GitHub Changelog](https://github.blog/changelog/),
+A light-mode reader for the [GitHub Changelog](https://blog.github.com/changelog/),
 [GitHub Next](https://githubnext.com/), and selected developer news from Microsoft,
 GitHub, Azure DevOps, and VS Code, built as a
 [GitHub Copilot CLI](https://github.com/github/copilot-cli) **canvas extension**.
@@ -22,7 +22,7 @@ The extension source lives in [`.github/extensions/changelog-reader/`](.github/e
 |------|----------------|
 | `extension.mjs` | Wiring: HTTP server per instance, canvas + actions, `session.send` endpoints (`/api/discuss`, `/api/summarize`), the handoff-only context hook. |
 | `context.mjs` | Session-local, in-memory state: the article selected for discussion and pending reader handoffs, keyed by runtime session ID. |
-| `feed.mjs` | Fetch + parse RSS/Atom sources and Microsoft Learn's Azure DevOps release-note index and articles; deduplicate, sanitize HTML, extract plain text, and cache. |
+| `feed.mjs` | Fetch + parse RSS/Atom sources, GitHub Blog sitemaps and articles, and Microsoft Learn's Azure DevOps release-note index and articles; deduplicate, sanitize HTML, extract plain text, and cache. |
 | `store.mjs` | Durable per-user state shared by all sessions (last-read date, generated summary, relevant external article IDs) in `$COPILOT_HOME/changelog-reader/state.json`, independent of install location (state from older installs in `extensions/changelog-reader/artifacts/` is copied forward on first load). |
 | `ui.mjs` | The light-mode reading pane: header navigator, single-article view, summary page, and a tiny Markdown renderer. |
 
@@ -53,7 +53,12 @@ summaries without a stored date scope retain the original backlog browsing
 behavior.
 
 Feed pagination follows the requested or saved summary start, so busy weeks are
-not limited to three pages. Requests time out after 20 seconds. An unavailable
+not limited to three pages. The GitHub Changelog, AI & ML, and Security sources
+read [blog.github.com](https://blog.github.com/), whose RSS feeds only contain the
+newest posts and do not paginate. Older posts are discovered from the site's
+changelog and blog sitemaps back to the requested start (the last 14 days when no
+start is known), up to 100 article pages per source, and AI & ML and Security posts
+are selected by URL section from the shared blog feed. Article IDs are unchanged. Requests time out after 20 seconds. An unavailable
 source no longer blocks healthy feeds: the reader and status actions disclose
 source and later-page errors as **Coverage incomplete**. If every source fails,
 the reader displays an explicit error and Retry control. Read markers are not
