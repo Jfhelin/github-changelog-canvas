@@ -6,7 +6,10 @@ const SOURCES = [
     {
         key: "github",
         name: "GitHub Changelog",
-        feedUrl: "https://github.blog/changelog/feed/",
+        feedUrl: "https://blog.github.com/changelog/feed/",
+        sitemapUrl: "https://blog.github.com/sitemap-changelog.xml",
+        pathPrefix: "/changelog/",
+        format: "github-blog",
         idPrefix: "",
     },
     {
@@ -31,13 +34,19 @@ const SOURCES = [
     {
         key: "github-ai-ml",
         name: "GitHub AI & ML",
-        feedUrl: "https://github.blog/ai-and-ml/feed/",
+        feedUrl: "https://blog.github.com/feed/",
+        sitemapUrl: "https://blog.github.com/sitemap-blog.xml",
+        pathPrefix: "/ai-and-ml/",
+        format: "github-blog",
         idPrefix: "github-ai-ml:",
     },
     {
         key: "github-security",
         name: "GitHub Security",
-        feedUrl: "https://github.blog/security/feed/",
+        feedUrl: "https://blog.github.com/feed/",
+        sitemapUrl: "https://blog.github.com/sitemap-blog.xml",
+        pathPrefix: "/security/",
+        format: "github-blog",
         idPrefix: "github-security:",
     },
     {
@@ -61,6 +70,11 @@ const SOURCES = [
 let cache = { at: 0, sinceISO: null, minPages: 0, entries: [], errors: [] };
 const CACHE_MS = 5 * 60 * 1000;
 const MAX_PAGES = 50;
+// blog.github.com serves only its newest posts in RSS and ignores ?paged=N,
+// so older posts in the window are discovered from its sitemaps.
+const DEFAULT_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+const MAX_ARTICLES = 100;
+const ARTICLE_CONCURRENCY = 6;
 
 function decodeEntities(str) {
     if (!str) return "";
@@ -257,24 +271,40 @@ async function fetchPage(source, paged) {
     return fetchText(url, "application/rss+xml, text/xml");
 }
 
-function learnContentBlocks(html) {
+function absolutizeUrls(html, base) {
+    return html.replace(/\b(href|src)=(["'])(.*?)\2/gi, (match, attribute, quote, value) => {
+        try {
+            return `${attribute}=${quote}${new URL(decodeEntities(value), base).href.replace(/"/g, "&quot;")}${quote}`;
+        } catch {
+            return match;
+        }
+    });
+}
+
+// Returns the inner HTML of each top-level <div> whose opening tag matches
+// openTag, keeping nested divs.
+function divBlocks(html, openTag) {
     const blocks = [];
     let depth = 0, start = 0;
-    // Learn separates the title and article into .content divs, with nested
-    // divs for notes and code examples. Keep those, but not the page chrome.
     for (const tag of html.matchAll(/<\/?div\b[^>]*>/gi)) {
         if (depth === 0) {
-            if (/^<div\b[^>]*\bclass=["']content["']/i.test(tag[0])) {
+            if (openTag.test(tag[0])) {
                 start = tag.index + tag[0].length;
                 depth = 1;
             }
         } else if (/^<\/div/i.test(tag[0])) {
-            if (--depth === 0) blocks.push(html.slice(start, tag.index));
+            if (--depth === 0) blocks.push({ index: start, html: html.slice(start, tag.index) });
         } else {
             depth++;
         }
     }
     return blocks;
+}
+
+function learnContentBlocks(html) {
+    // Learn separates the title and article into .content divs, with nested
+    // divs for notes and code examples. Keep those, but not the page chrome.
+    return divBlocks(html, /^<div\b[^>]*\bclass=["']content["']/i).map((block) => block.html);
 }
 
 async function fetchAdoReleaseNotes(source, { minPages, sinceISO }) {
@@ -311,9 +341,7 @@ async function fetchAdoReleaseNotes(source, { minPages, sinceISO }) {
                 date,
                 categories: ["Azure DevOps", "Release notes"],
                 descriptionHtml: firstTag(blocks[1], "p"),
-                contentHtml: blocks.join("\n").replace(/\b(href|src)=(["'])(.*?)\2/gi,
-                    (_, attribute, quote, value) =>
-                        `${attribute}=${quote}${new URL(decodeEntities(value), url).href.replace(/"/g, "&quot;")}${quote}`),
+                contentHtml: absolutizeUrls(blocks.join("\n"), url),
             }));
             if (cutoff !== null && Date.parse(date) <= cutoff) covered = true;
         } catch (error) {
@@ -330,7 +358,109 @@ async function fetchAdoReleaseNotes(source, { minPages, sinceISO }) {
     return { entries, errors };
 }
 
+// Fetches shared by sources reading the same feed or sitemap in one refresh.
+let sharedRequests = new Map();
+
+function sharedText(url, accept) {
+    if (!sharedRequests.has(url)) sharedRequests.set(url, fetchText(url, accept));
+    return sharedRequests.get(url);
+}
+
+function metaContent(html, attribute, name) {
+    const re = new RegExp(`<meta\\b[^>]*\\b${attribute}=["']${name}["'][^>]*\\bcontent=["']([^"']*)["']`, "i");
+    return decodeEntities(html.match(re)?.[1] || "").trim();
+}
+
+function parseGithubBlogArticle(html, url, source) {
+    const title = metaContent(html, "property", "og:title");
+    const date = toISO(metaContent(html, "property", "article:published_time"));
+    const body = divBlocks(html, /^<div\b[^>]*\bclass=["']markdown-body\b/i)[0];
+    if (!title || !date || !body || !htmlToText(body.html)) {
+        throw new Error("GitHub Blog article is missing its title, publication date, or article content.");
+    }
+    const header = html.slice(0, body.index);
+    // The article's own labels are the first chip list; later label lists belong to related posts.
+    const chips = html.match(/<ul\b[^>]*\bclass=["'][^"']*_chips_[^>]*>([\s\S]*?)<\/ul>/i)?.[1] || "";
+    const labels = [...chips.matchAll(/<a\b[^>]*\bhref=["'][^"']*\?label=[^"']*["'][^>]*>([^<]+)<\/a>/gi)]
+        .map((match) => decodeEntities(match[1]).trim());
+    const badge = decodeEntities(header.match(/<span\b[^>]*\bclass=["'][^"']*_badge_[^>]*>([^<]+)<\/span>/i)?.[1] || "").trim();
+    return buildEntry(source, {
+        id: slugFromLink(url),
+        title,
+        link: url,
+        author: metaContent(html, "name", "author"),
+        date,
+        categories: [...new Set([badge, ...labels].filter(Boolean))],
+        descriptionHtml: metaContent(html, "property", "og:description"),
+        contentHtml: absolutizeUrls(body.html, url),
+    });
+}
+
+function sitemapUrls(xml) {
+    return [...xml.matchAll(/<url>([\s\S]*?)<\/url>/gi)].map((match) => ({
+        url: decodeEntities(firstTag(match[1], "loc").trim()),
+        lastmod: Date.parse(firstTag(match[1], "lastmod").trim()),
+    }));
+}
+
+function inSection(link, prefix) {
+    try {
+        return new URL(link).pathname.startsWith(prefix);
+    } catch {
+        return false;
+    }
+}
+
+async function fetchGithubBlog(source, { sinceISO }) {
+    const cutoff = sinceISO ? Date.parse(sinceISO) : Date.now() - DEFAULT_WINDOW_MS;
+    const entries = [];
+    const errors = [];
+    const [feed, sitemap] = await Promise.allSettled([
+        sharedText(source.feedUrl, "application/rss+xml, text/xml"),
+        sharedText(source.sitemapUrl, "application/xml, text/xml"),
+    ]);
+    if (feed.status === "rejected" && sitemap.status === "rejected") throw feed.reason;
+    if (feed.status === "fulfilled") {
+        entries.push(...parseRssItems(feed.value, source).filter((entry) => inSection(entry.link, source.pathPrefix)));
+    } else {
+        errors.push({ source: source.name, url: source.feedUrl, message: feed.reason.message });
+    }
+    if (sitemap.status === "rejected") {
+        errors.push({ source: source.name, url: source.sitemapUrl, message: `Older articles unavailable: ${sitemap.reason.message}` });
+        return { entries, errors };
+    }
+
+    const known = new Set(entries.map((entry) => entry.link.replace(/\/$/, "")));
+    const missing = sitemapUrls(sitemap.value)
+        .filter(({ url, lastmod }) => inSection(url, source.pathPrefix) && lastmod >= cutoff && !known.has(url.replace(/\/$/, "")))
+        .sort((a, b) => b.lastmod - a.lastmod);
+    if (missing.length > MAX_ARTICLES) {
+        errors.push({
+            source: source.name, url: source.sitemapUrl,
+            message: `Reached the ${MAX_ARTICLES}-article limit before covering the requested range.`,
+        });
+    }
+    const queue = missing.slice(0, MAX_ARTICLES);
+    const fetched = [];
+    async function worker() {
+        while (queue.length) {
+            const { url } = queue.shift();
+            try {
+                const entry = parseGithubBlogArticle(await fetchText(url, "text/html"), url, source);
+                // Sitemap lastmod can follow later edits; keep only posts published in range.
+                if (Date.parse(entry.date) >= cutoff) fetched.push(entry);
+            } catch (error) {
+                errors.push({ source: source.name, url, message: error.message });
+            }
+        }
+    }
+    await Promise.all(Array.from({ length: ARTICLE_CONCURRENCY }, worker));
+    entries.push(...fetched);
+    return { entries, errors };
+}
+
 async function fetchSource(source, { minPages, sinceISO }) {
+    if (source.format === "github-blog") return fetchGithubBlog(source, { sinceISO });
     if (source.format === "learn-release-notes") return fetchAdoReleaseNotes(source, { minPages, sinceISO });
     const cutoff = sinceISO ? Date.parse(sinceISO) : null;
     const seen = new Set();
@@ -388,6 +518,7 @@ export async function fetchEntries({ minPages = 3, sinceISO = null, force = fals
         return cache.entries;
     }
 
+    sharedRequests = new Map();
     const results = await Promise.allSettled(SOURCES.map((source) => fetchSource(source, { minPages, sinceISO })));
     const perSource = [];
     const errors = [];
