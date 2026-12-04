@@ -1,4 +1,4 @@
-// Fetches developer news feeds and Microsoft Learn release notes.
+// Fetches developer news feeds, the Changelog archive, and Microsoft Learn release notes.
 // No third-party deps: the feeds are controlled sources, so a focused regex
 // parser is sufficient and keeps the extension dependency-free.
 
@@ -8,6 +8,7 @@ const SOURCES = [
         name: "GitHub Changelog",
         feedUrl: "https://github.blog/changelog/feed/",
         idPrefix: "",
+        archiveUrl: "https://blog.github.com/changelog/",
     },
     {
         key: "github-next",
@@ -257,24 +258,134 @@ async function fetchPage(source, paged) {
     return fetchText(url, "application/rss+xml, text/xml");
 }
 
-function learnContentBlocks(html) {
+function attribute(tag, name) {
+    return decodeEntities(tag.match(new RegExp(`\\s${name}=["']([^"']*)["']`, "i"))?.[1] || "");
+}
+
+function elementBlocks(html, element, matches) {
     const blocks = [];
     let depth = 0, start = 0;
-    // Learn separates the title and article into .content divs, with nested
-    // divs for notes and code examples. Keep those, but not the page chrome.
-    for (const tag of html.matchAll(/<\/?div\b[^>]*>/gi)) {
+    for (const tag of html.matchAll(new RegExp(`<\\/?${element}\\b[^>]*>`, "gi"))) {
         if (depth === 0) {
-            if (/^<div\b[^>]*\bclass=["']content["']/i.test(tag[0])) {
+            if (tag[0][1] !== "/" && matches(tag[0])) {
                 start = tag.index + tag[0].length;
                 depth = 1;
             }
-        } else if (/^<\/div/i.test(tag[0])) {
+        } else if (tag[0][1] === "/") {
             if (--depth === 0) blocks.push(html.slice(start, tag.index));
         } else {
             depth++;
         }
     }
     return blocks;
+}
+
+function contentBlocks(html, className) {
+    return elementBlocks(html, "div", (tag) => attribute(tag, "class").split(/\s+/).includes(className));
+}
+
+function resolveHtmlUrls(html, url) {
+    return html.replace(/\b(href|src)=(["'])(.*?)\2/gi, (_, name, quote, value) =>
+        `${name}=${quote}${new URL(decodeEntities(value), url).href.replace(/&/g, "&amp;")
+            .replace(/"/g, "&quot;").replace(/'/g, "&#39;")}${quote}`);
+}
+
+function changelogArchiveEntries(html, archiveUrl, year) {
+    const blocks = elementBlocks(html, "li", (tag) => /\sdata-entry(?:\s|=|>)/i.test(tag));
+    if (!blocks.length) throw new Error("No Changelog entries found in the archive.");
+    return blocks.map((block) => {
+        const anchor = block.match(/<a\b[^>]*>[\s\S]*?<\/a>/i)?.[0] || "";
+        const link = new URL(attribute(anchor, "href"), archiveUrl);
+        const day = attribute(block.match(/<time\b[^>]*>/i)?.[0] || "", "datetime");
+        if (link.origin !== new URL(archiveUrl).origin ||
+            !/^\/changelog\/\d{4}-\d{2}-\d{2}-[^/]+\/?$/.test(link.pathname) ||
+            !/^\d{4}-\d{2}-\d{2}$/.test(day) || !toISO(day) || Number(day.slice(0, 4)) !== year) {
+            throw new Error("Changelog archive entry has an invalid article URL or publication date.");
+        }
+        return {
+            id: slugFromLink(link.href),
+            link: link.href,
+            day,
+            categories: [...block.matchAll(/<a\b[^>]*>[\s\S]*?<\/a>/gi)]
+                .filter(([tag]) => attribute(tag, "href").includes("?label="))
+                .map(([tag]) => htmlToText(tag)),
+        };
+    });
+}
+
+async function fetchChangelogArticle(source, entry) {
+    const html = await fetchText(entry.link, "text/html");
+    const title = htmlToText(firstTag(html, "h1"));
+    const published = [...html.matchAll(/<meta\b[^>]*>/gi)]
+        .find(([tag]) => attribute(tag, "property") === "article:published_time")?.[0] || "";
+    const date = toISO(attribute(published, "content"));
+    const body = contentBlocks(html, "markdown-body")[0];
+    if (!title || !date || !htmlToText(body)) {
+        throw new Error("Changelog article is missing its title, publication date, or full content.");
+    }
+    return buildEntry(source, {
+        ...entry,
+        title,
+        date,
+        author: "",
+        descriptionHtml: firstTag(body, "p"),
+        contentHtml: resolveHtmlUrls(body, entry.link),
+    });
+}
+
+async function fetchChangelogArchive(source, { entries, pageSize, minPages, sinceISO }) {
+    const cutoff = sinceISO ? Date.parse(sinceISO) : null;
+    const target = (cutoff === null ? minPages : MAX_PAGES) * pageSize;
+    const seen = new Set(entries.map((entry) => entry.id));
+    const recovered = [], errors = [];
+    const firstYear = new Date().getUTCFullYear();
+    const lastYear = cutoff === null ? firstYear - MAX_PAGES + 1 : new Date(cutoff).getUTCFullYear();
+    let examined = entries.length;
+
+    for (let year = firstYear; year >= lastYear && year > firstYear - MAX_PAGES; year--) {
+        const url = `${source.archiveUrl}${year}/`;
+        let articles;
+        try {
+            articles = changelogArchiveEntries(await fetchText(url, "text/html"), url, year)
+                // Archive dates have day precision; article metadata supplies the exact timestamp.
+                .filter((entry) => cutoff === null || Date.parse(entry.day) + 86400000 > cutoff)
+                .sort((a, b) => b.day.localeCompare(a.day))
+                .filter((entry) => {
+                    if (seen.has(entry.id)) return false;
+                    seen.add(entry.id);
+                    return true;
+                });
+        } catch (error) {
+            errors.push({ source: source.name, url, message: `Archive fallback: ${error.message}` });
+            return { entries: recovered, errors };
+        }
+        const selected = articles.slice(0, Math.max(0, target - examined));
+        for (let start = 0; start < selected.length; start += 4) {
+            const batch = selected.slice(start, start + 4);
+            const results = await Promise.allSettled(batch.map((entry) => fetchChangelogArticle(source, entry)));
+            for (const [index, result] of results.entries()) {
+                if (result.status === "fulfilled") recovered.push(result.value);
+                else errors.push({
+                    source: source.name, url: batch[index].link,
+                    message: `Archive article: ${result.reason.message}`,
+                });
+            }
+        }
+        examined += selected.length;
+        if (selected.length < articles.length || (examined >= target && year > lastYear)) {
+            if (cutoff !== null) errors.push({
+                source: source.name, url,
+                message: `Archive fallback reached the ${target}-article limit before covering the requested range.`,
+            });
+            return { entries: recovered, errors };
+        }
+        if (cutoff === null && examined >= target) return { entries: recovered, errors };
+    }
+    if (lastYear <= firstYear - MAX_PAGES) errors.push({
+        source: source.name, url: source.archiveUrl,
+        message: `Archive fallback reached the ${MAX_PAGES}-year limit before covering the requested range.`,
+    });
+    return { entries: recovered, errors };
 }
 
 async function fetchAdoReleaseNotes(source, { minPages, sinceISO }) {
@@ -297,7 +408,7 @@ async function fetchAdoReleaseNotes(source, { minPages, sinceISO }) {
     for (const [sprint, url] of ordered.slice(0, MAX_PAGES)) {
         try {
             const html = await fetchText(url, "text/html");
-            const blocks = learnContentBlocks(html);
+            const blocks = contentBlocks(html, "content");
             const title = htmlToText(firstTag(blocks[0] || "", "h1"));
             const date = toISO(html.match(/<meta\b[^>]*\bname=["']ms\.date["'][^>]*\bcontent=["']([^"']+)["']/i)?.[1]);
             if (!title || !date || !htmlToText(blocks.slice(1).join("\n"))) {
@@ -311,9 +422,7 @@ async function fetchAdoReleaseNotes(source, { minPages, sinceISO }) {
                 date,
                 categories: ["Azure DevOps", "Release notes"],
                 descriptionHtml: firstTag(blocks[1], "p"),
-                contentHtml: blocks.join("\n").replace(/\b(href|src)=(["'])(.*?)\2/gi,
-                    (_, attribute, quote, value) =>
-                        `${attribute}=${quote}${new URL(decodeEntities(value), url).href.replace(/"/g, "&quot;")}${quote}`),
+                contentHtml: resolveHtmlUrls(blocks.join("\n"), url),
             }));
             if (cutoff !== null && Date.parse(date) <= cutoff) covered = true;
         } catch (error) {
@@ -336,6 +445,8 @@ async function fetchSource(source, { minPages, sinceISO }) {
     const seen = new Set();
     const entries = [];
     const errors = [];
+    let pageSize = 0;
+    let needsArchive = false;
 
     for (let page = 1; page <= MAX_PAGES; page++) {
         let xml;
@@ -344,10 +455,15 @@ async function fetchSource(source, { minPages, sinceISO }) {
         } catch (err) {
             if (page === 1) throw err;
             errors.push({ source: source.name, url: source.feedUrl, message: `Page ${page}: ${err.message}` });
+            needsArchive = true;
             break;
         }
         const items = parseEntries(xml, source);
-        if (!items.length) break;
+        if (!items.length) {
+            needsArchive = page > 1;
+            break;
+        }
+        if (page === 1) pageSize = items.length;
         let added = 0;
         for (const item of items) {
             if (seen.has(item.id)) continue;
@@ -359,15 +475,30 @@ async function fetchSource(source, { minPages, sinceISO }) {
 
         const pageDates = items.map((item) => Date.parse(item.date || 0)).filter(Number.isFinite);
         const coveredCutoff = cutoff !== null && pageDates.length > 0 && Math.min(...pageDates) <= cutoff;
-        if (page >= minPages && (cutoff === null || coveredCutoff)) break;
-        if (!added || page === MAX_PAGES) {
+        if (source.archiveUrl && coveredCutoff) break;
+        if (!added) {
             errors.push({
                 source: source.name, url: source.feedUrl,
-                message: !added ? `Page ${page}: feed repeated articles before covering the requested range.`
-                    : `Reached the ${MAX_PAGES}-page limit before covering the requested range.`,
+                message: `Page ${page}: feed repeated articles before covering the requested range.`,
             });
+            needsArchive = true;
             break;
         }
+        if (page >= minPages && (cutoff === null || coveredCutoff)) break;
+        if (page === MAX_PAGES) {
+            errors.push({
+                source: source.name, url: source.feedUrl,
+                message: `Reached the ${MAX_PAGES}-page limit before covering the requested range.`,
+            });
+            needsArchive = true;
+            break;
+        }
+    }
+    if (source.archiveUrl && needsArchive) {
+        const fallback = await fetchChangelogArchive(source, { entries, pageSize, minPages, sinceISO });
+        entries.push(...fallback.entries);
+        if (!fallback.errors.length) return { entries, errors: [] };
+        errors.push(...fallback.errors);
     }
     return { entries, errors };
 }

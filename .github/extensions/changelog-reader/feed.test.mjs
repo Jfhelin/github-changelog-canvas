@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fetchEntries, getFeedErrors } from "./feed.mjs";
+import { scopeCandidates } from "./summary.mjs";
 
 const item = (id, date) => `<item><title>${id}</title><link>https://github.blog/changelog/${id}</link><pubDate>${date}</pubDate><description>Article</description></item>`;
 const rss = (items = "") => `<rss><channel>${items}</channel></rss>`;
@@ -20,6 +21,19 @@ const learnArticle = (sprint, date = "2026-10-01") => `<html><head>
 const otherFeed = (url) => new Response(url === learnIndexUrl ? learnIndex([280])
     : url.startsWith(learnBase) ? learnArticle(280) : rss());
 const githubEntries = (entries) => entries.filter((entry) => entry.source === "github");
+const archiveBase = "https://blog.github.com/changelog/";
+const archive = (articles) => `<ul>${articles.map(([id, day = id.slice(0, 10)]) =>
+    `<li data-entry><time datetime="${day}">${day}</time>
+    <a href="/changelog/${id}/">Archive title</a><ul>
+    <li><a href="/changelog/2026/?label=copilot">Copilot</a></li>
+    <li><a href="/changelog/2026/?label=security">Security</a></li></ul></li>`).join("")}</ul>`;
+const changelogArticle = (date) => `<html><head>
+    <meta content="${date}" property="article:published_time"></head><body>
+    <nav>Navigation noise</nav><h1><span>Recovered &amp; readable</span></h1>
+    <div class="markdown-body markdown-body--changelog"><p>Full article.</p>
+    <div><p>Nested details.</p></div><h2>Final section</h2><p>Last detail.</p>
+    <img src="/images/recovery.png"><a href="../2026-11-01-related/">Related</a>
+    <script>unsafe()</script></div><aside>Related posts noise</aside></body></html>`;
 
 test("one unavailable feed does not prevent reading available feeds", async (t) => {
     t.mock.method(globalThis, "fetch", async (url, options) => {
@@ -80,6 +94,135 @@ test("pagination limits and repeated pages disclose incomplete coverage", async 
         });
         await fetchEntries({ minPages: 3, sinceISO: "2026-10-23T07:31:12.652Z", force: true });
         assert.match(getFeedErrors()[0].message, repeated ? /repeated articles/ : /50-page limit/);
+        mock.mock.restore();
+    }
+});
+
+test("Changelog recovers repeated, failed, or empty later pages with exact dates and full readable content", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-04T08:03:57Z") });
+    const known = "2026-12-03-known";
+    const missing = "2026-11-25-missing";
+    const boundary = "2026-11-26-before";
+    const older = "2026-11-25-old";
+    for (const failure of ["repeated", "failed", "empty"]) {
+        const requested = [];
+        const mock = t.mock.method(globalThis, "fetch", async (url) => {
+            requested.push(url);
+            if (url.startsWith("https://github.blog/changelog/feed/")) {
+                if (url.includes("paged=") && failure !== "repeated") {
+                    return failure === "empty" ? new Response(rss()) : new Response("", { status: 503 });
+                }
+                return new Response(rss(item(known, "2026-12-04T01:29:34Z")));
+            }
+            if (url === `${archiveBase}2026/`) return new Response(archive([
+                [known, "2026-12-04"], [missing, "2026-11-26"], [boundary], [older],
+            ]));
+            if (url === `${archiveBase}${missing}/`) return new Response(changelogArticle("2026-11-26T10:00:00Z"));
+            if (url === `${archiveBase}${boundary}/`) return new Response(changelogArticle("2026-11-26T07:00:00Z"));
+            return otherFeed(url);
+        });
+        const scope = { after: "2026-11-26T08:03:57.665Z", before: "2026-12-04T08:03:57.665Z" };
+        const entries = githubEntries(await fetchEntries({ minPages: 2, sinceISO: scope.after, force: true }));
+        assert.deepEqual(scopeCandidates(entries, scope).map((entry) => entry.id), [known, missing]);
+        const recovered = entries.find((entry) => entry.id === missing);
+        assert.equal(recovered.date, "2026-11-26T10:00:00.000Z", "metadata, not the slug, determines publication");
+        assert.equal(recovered.title, "Recovered & readable");
+        assert.deepEqual(recovered.categories, ["Copilot", "Security"]);
+        assert.match(recovered.contentText, /Full article\.[\s\S]*Nested details\.[\s\S]*Last detail\./);
+        assert.doesNotMatch(recovered.contentText, /Navigation noise|Related posts noise|unsafe/);
+        assert.ok(recovered.contentHtml.includes('src="https://blog.github.com/images/recovery.png"'));
+        assert.ok(recovered.contentHtml.includes(`href="${archiveBase}2026-11-01-related/"`));
+        assert.equal(entries.filter((entry) => entry.id === known).length, 1);
+        assert.equal(entries[0].link, `https://github.blog/changelog/${known}`, "RSS entries retain their original identity");
+        assert.ok(!requested.includes(`${archiveBase}${known}/`), "do not refetch feed articles");
+        assert.ok(!requested.includes(`${archiveBase}${older}/`), "skip days wholly before the cutoff");
+        assert.deepEqual(getFeedErrors(), [], "successful archive recovery restores coverage");
+        mock.mock.restore();
+    }
+});
+
+test("Changelog archive recovery crosses calendar years", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-01-03T08:00:00Z") });
+    const requested = [];
+    t.mock.method(globalThis, "fetch", async (url) => {
+        requested.push(url);
+        if (url.startsWith("https://github.blog/changelog/feed/")) {
+            return new Response(rss(item("2026-01-02-known", "2026-01-02T10:00:00Z")));
+        }
+        if (url === `${archiveBase}2026/`) return new Response(archive([["2026-01-02-known"], ["2026-01-01-new"]]));
+        if (url === `${archiveBase}2025/`) return new Response(archive([["2025-12-31-old"], ["2025-12-30-skip"]]));
+        if (url === `${archiveBase}2026-01-01-new/`) return new Response(changelogArticle("2026-01-01T10:00:00Z"));
+        if (url === `${archiveBase}2025-12-31-old/`) return new Response(changelogArticle("2025-12-31T23:00:00Z"));
+        return otherFeed(url);
+    });
+    const entries = githubEntries(await fetchEntries({ sinceISO: "2025-12-31T12:00:00Z", force: true }));
+    assert.deepEqual(entries.map((entry) => entry.id), ["2026-01-02-known", "2026-01-01-new", "2025-12-31-old"]);
+    assert.equal(requested.filter((url) => /^https:\/\/blog.github.com\/changelog\/\d{4}\/$/.test(url)).length, 2);
+    assert.deepEqual(getFeedErrors(), []);
+});
+
+test("Changelog partial article recovery retains healthy articles and reports every failed article", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-04T08:00:00Z") });
+    t.mock.method(globalThis, "fetch", async (url) => {
+        if (url.startsWith("https://github.blog/changelog/feed/")) {
+            return new Response(rss(item("2026-12-04-known", "2026-12-04T01:00:00Z")));
+        }
+        if (url === `${archiveBase}2026/`) return new Response(archive([
+            ["2026-12-04-known"], ["2026-12-03-good"], ["2026-12-02-invalid"], ["2026-12-01-down"],
+        ]));
+        if (url === `${archiveBase}2026-12-03-good/`) return new Response(changelogArticle("2026-12-03T10:00:00Z"));
+        if (url === `${archiveBase}2026-12-02-invalid/`) return new Response(changelogArticle("not a date"));
+        if (url === `${archiveBase}2026-12-01-down/`) return new Response("", { status: 503 });
+        return otherFeed(url);
+    });
+    const entries = githubEntries(await fetchEntries({ sinceISO: "2026-11-26T08:00:00Z", force: true }));
+    assert.deepEqual(entries.map((entry) => entry.id), ["2026-12-04-known", "2026-12-03-good"]);
+    assert.equal(getFeedErrors().length, 3);
+    assert.match(getFeedErrors()[0].message, /repeated/);
+    assert.match(getFeedErrors()[1].message, /Archive article:.*publication date/);
+    assert.match(getFeedErrors()[2].message, /Archive article:.*503/);
+});
+
+test("Changelog malformed or unavailable archives preserve RSS articles and disclose incomplete coverage", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-04T08:00:00Z") });
+    for (const body of [null, "<html>No archive entries</html>", archive([["2026-12-01-bad", "not a date"]])]) {
+        const mock = t.mock.method(globalThis, "fetch", async (url) => {
+            if (url.startsWith("https://github.blog/changelog/feed/")) {
+                return new Response(rss(item("2026-12-04-known", "2026-12-04T01:00:00Z")));
+            }
+            if (url === `${archiveBase}2026/`) return new Response(body, { status: body === null ? 503 : 200 });
+            return otherFeed(url);
+        });
+        const entries = githubEntries(await fetchEntries({ sinceISO: "2026-11-26T08:00:00Z", force: true }));
+        assert.equal(entries.length, 1);
+        assert.equal(getFeedErrors().length, 2);
+        assert.match(getFeedErrors()[1].message, /Archive fallback:/);
+        mock.mock.restore();
+    }
+});
+
+test("Changelog archive recovery matches the default page depth and discloses historical request limits", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-04T08:00:00Z") });
+    for (const sinceISO of [null, "2026-11-01T00:00:00Z"]) {
+        let articles = 0;
+        const mock = t.mock.method(globalThis, "fetch", async (url) => {
+            if (url.startsWith("https://github.blog/changelog/feed/")) {
+                return new Response(rss(item("2026-12-04-known", "2026-12-04T01:00:00Z")));
+            }
+            if (url === `${archiveBase}2026/`) return new Response(archive([
+                ["2026-12-04-known"], ...Array.from({ length: 50 }, (_, i) => [`2026-11-30-extra-${i}`]),
+            ]));
+            if (url.startsWith(archiveBase)) {
+                articles++;
+                return new Response(changelogArticle("2026-11-30T10:00:00Z"));
+            }
+            return otherFeed(url);
+        });
+        const entries = githubEntries(await fetchEntries({ minPages: 3, sinceISO, force: true }));
+        assert.equal(entries.length, sinceISO ? 50 : 3);
+        assert.equal(articles, sinceISO ? 49 : 2);
+        if (sinceISO) assert.match(getFeedErrors().at(-1).message, /50-article limit/);
+        else assert.deepEqual(getFeedErrors(), []);
         mock.mock.restore();
     }
 });
