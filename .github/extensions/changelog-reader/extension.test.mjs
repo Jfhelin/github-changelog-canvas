@@ -18,6 +18,7 @@ test("actions, HTTP navigation, lookup and discussion share the saved scope with
     const sent = [];
     const nativeFetch = globalThis.fetch;
     const fetchedPages = [];
+    let recoverFromArchive = false;
     const marker = "2026-01-01T00:00:00.000Z";
     const legacyStatePath = join(home, "extensions/changelog-reader/artifacts/state.json");
     const statePath = join(home, "changelog-reader/state.json");
@@ -62,7 +63,7 @@ test("actions, HTTP navigation, lookup and discussion share the saved scope with
         if (String(url).startsWith("http://127.0.0.1:")) return nativeFetch(url, options);
         if (url.endsWith("/release-notes/toc.json")) return new Response("", { status: 404 });
         if (url.startsWith("https://github.blog/changelog/feed/")) {
-            const page = Number(new URL(url).searchParams.get("paged") || 1);
+            const page = recoverFromArchive ? 1 : Number(new URL(url).searchParams.get("paged") || 1);
             fetchedPages.push(page);
             const day = 7 - page;
             return new Response(`<rss><channel><item><title>Page ${page}</title>
@@ -70,6 +71,12 @@ test("actions, HTTP navigation, lookup and discussion share the saved scope with
                 <pubDate>2026-01-0${day}T12:00:00Z</pubDate>
                 <description>${articleText}</description></item></channel></rss>`);
         }
+        if (url === "https://blog.github.com/changelog/2026/") return new Response(`<ul><li data-entry>
+            <time datetime="2026-01-03">Jan 3</time>
+            <a href="/changelog/2026-01-03-recovered/">Recovered update</a></li></ul>`);
+        if (url === "https://blog.github.com/changelog/2026-01-03-recovered/") return new Response(`
+            <meta property="article:published_time" content="2026-01-03T12:00:00Z">
+            <h1>Recovered update</h1><div class="markdown-body"><p>${articleText}</p></div>`);
         return new Response("<rss><channel></channel></rss>");
     });
     await import("./extension.mjs");
@@ -167,6 +174,27 @@ test("actions, HTTP navigation, lookup and discussion share the saved scope with
     await writeFile(statePath, JSON.stringify({ ...state, selectedId: "page-4" }));
     assert.equal((await action("changelog_status")).selectedId, "page-5");
     assert.equal(await hook(GENERIC_PROMPT), undefined);
+
+    // Archive articles enter the same scoped summary, HTTP queue, lookup, and discussion paths.
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-04T08:00:00Z") });
+    recoverFromArchive = true;
+    await http("api/state?force=1");
+    const recovered = await action("get_unread_for_summary", { after: result.scope.after, before: result.scope.before });
+    assert.ok(recovered.candidateIds.includes("2026-01-03-recovered"));
+    await action("set_unread_summary", {
+        scope: recovered.scope, candidateIds: recovered.candidateIds, relevantExternalIds: [],
+        markdown: "## GitHub Changelog\n### Updates\n" +
+            recovered.articles.map((entry) => `- [${entry.title}](article:${entry.id})`).join("\n"),
+    });
+    const recoveredView = (await http("api/state")).body;
+    assert.equal(recoveredView.summary.valid, true);
+    assert.deepEqual(recoveredView.articles.map((entry) => entry.id), recovered.candidateIds);
+    assert.ok(recoveredView.articles.find((entry) => entry.id === "2026-01-03-recovered").contentHtml.includes(articleText));
+    assert.equal((await action("get_changelog_article", { id: "2026-01-03-recovered" })).content, articleText.trim());
+    assert.equal((await http("api/discuss", { id: "2026-01-03-recovered" })).body.ok, true);
+    assert.ok((await hook(sent.at(-1))).additionalContext.includes(articleText.trim()));
+    assert.equal(JSON.parse(await readFile(statePath, "utf8")).lastReadISO, marker);
+
     await writeFile(statePath, "invalid state");
     await assert.rejects(action("changelog_status"), SyntaxError);
 });

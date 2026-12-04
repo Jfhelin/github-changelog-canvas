@@ -22,7 +22,7 @@ The extension source lives in [`.github/extensions/changelog-reader/`](.github/e
 |------|----------------|
 | `extension.mjs` | Wiring: HTTP server per instance, canvas + actions, `session.send` endpoints (`/api/discuss`, `/api/summarize`), the handoff-only context hook. |
 | `context.mjs` | Session-local, in-memory state: the article selected for discussion and pending reader handoffs, keyed by runtime session ID. |
-| `feed.mjs` | Fetch + parse RSS/Atom sources and Microsoft Learn's Azure DevOps release-note index and articles; deduplicate, sanitize HTML, extract plain text, and cache. |
+| `feed.mjs` | Fetch + parse RSS/Atom sources, the GitHub Changelog archive fallback, and Microsoft Learn release notes; deduplicate, sanitize HTML, extract plain text, and cache. |
 | `store.mjs` | Durable per-user state shared by all sessions (last-read date, generated summary, relevant external article IDs) in `$COPILOT_HOME/changelog-reader/state.json`, independent of install location (state from older installs in `extensions/changelog-reader/artifacts/` is copied forward on first load). |
 | `ui.mjs` | The light-mode reading pane: header navigator, single-article view, summary page, and a tiny Markdown renderer. |
 
@@ -57,7 +57,22 @@ not limited to three pages. Requests time out after 20 seconds. An unavailable
 source no longer blocks healthy feeds: the reader and status actions disclose
 source and later-page errors as **Coverage incomplete**. If every source fails,
 the reader displays an explicit error and Retry control. Read markers are not
-changed by feed failures. Azure DevOps sprint release notes come directly from
+changed by feed failures.
+
+If GitHub Changelog pagination repeats the first page, fails, ends early, or
+hits its page limit before covering the requested start, the reader automatically
+uses the official yearly Changelog archives, including previous years when needed.
+It fetches missing articles' full content and original publication timestamps,
+deduplicates them against the feed, and includes them in the **same canvas**,
+summary, article navigation, and discussion workflow. Existing article IDs and
+read markers are preserved. Successful recovery clears the Changelog pagination
+warning; archive or article failures remain visible as incomplete coverage and
+do not discard healthy articles. Without a requested start, recovery targets the
+usual three pages' worth of articles. Historical recovery is bounded to 50 feed
+pages' worth of articles and 50 calendar years, with at most four article requests
+in flight; a bound that prevents covering the requested range is disclosed.
+
+Azure DevOps sprint release notes come directly from
 [Microsoft Learn's published index](https://learn.microsoft.com/en-us/azure/devops/release-notes/toc.json),
 not the unavailable GitHub commit feed. The reader discovers canonical sprint
 articles, loads their full content, and uses the publication date rather than
