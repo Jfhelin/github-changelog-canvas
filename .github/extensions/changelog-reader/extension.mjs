@@ -257,7 +257,8 @@ async function handleRequest(req, res, renderPage, sessionId) {
                     "sourceName, then use short topic subheadings. Do not repeat source names in individual bullets. Keep " +
                     "it concise and skimmable. In every bullet, make a short descriptive phrase an internal Markdown link " +
                     "using the exact article ID as the target, for example [descriptive phrase](article:EXACT_ID). Do not " +
-                    "use external URLs in summary links. Then call set_unread_summary with the Markdown and the exact IDs " +
+                    "use external URLs in summary links. Disclose returned feedErrors in chat, not in the saved Markdown: " +
+                    "the canvas shows the current coverage separately. Then call set_unread_summary with the Markdown and the exact IDs " +
                     "of every included article whose source is neither GitHub Changelog nor GitHub Next."
             );
             json(res, 200, { ok, generating: ok, unreadCount: view.status.unreadCount });
@@ -388,7 +389,8 @@ const canvas = createCanvas({
             description:
                 "Return unread candidates and article content only within the user's requested publication range. " +
                 "Include all GitHub Changelog and GitHub Next entries in that scope, then apply relevanceProfile " +
-                "to other sources; do not use or report the broader unread-backlog count. " + summaryScopeInstructions,
+                "to other sources; do not use or report the broader unread-backlog count. Report feedErrors in chat, " +
+                "not in the saved summary; the canvas shows current coverage separately. " + summaryScopeInstructions,
             inputSchema: {
                 type: "object",
                 properties: summaryRangeProperties,

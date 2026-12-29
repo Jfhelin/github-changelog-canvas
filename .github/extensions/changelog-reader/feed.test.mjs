@@ -69,6 +69,25 @@ test("pagination follows the requested start beyond the minimum page count", asy
     assert.deepEqual(getFeedErrors(), []);
 });
 
+test("the canonical GitHub Blog feed reaches older articles without category redirects", async (t) => {
+    const root = "https://blog.github.com/feed/";
+    const requests = [];
+    t.mock.method(globalThis, "fetch", async (url) => {
+        if (url !== root && !url.startsWith(`${root}?`)) return otherFeed(url);
+        requests.push(url);
+        const second = url.endsWith("paged=2");
+        const link = `https://blog.github.com/${second ? "security/older" : "ai-and-ml/newer"}/`;
+        const date = second ? "Wed, 21 Oct 2026 10:00:00 +0000" : "Thu, 29 Oct 2026 10:00:00 +0000";
+        return new Response(rss(`<item><title>Article</title><link>${link}</link><pubDate>${date}</pubDate></item>`));
+    });
+    const entries = await fetchEntries({ minPages: 1, sinceISO: "2026-10-23T00:00:00Z", force: true });
+    assert.deepEqual(requests, [root, `${root}?paged=2`]);
+    assert.deepEqual(entries.filter((entry) => entry.sourceName === "GitHub Blog").map((entry) => entry.id), [
+        "github-ai-ml:/ai-and-ml/newer", "github-ai-ml:/security/older",
+    ]);
+    assert.deepEqual(getFeedErrors(), []);
+});
+
 test("later-page errors retain available articles and disclose incomplete coverage", async (t) => {
     t.mock.method(globalThis, "fetch", async (url) => {
         if (url === "https://github.blog/changelog/feed/") {

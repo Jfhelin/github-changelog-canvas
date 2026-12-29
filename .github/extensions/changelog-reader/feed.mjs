@@ -31,15 +31,11 @@ const SOURCES = [
     },
     {
         key: "github-ai-ml",
-        name: "GitHub AI & ML",
-        feedUrl: "https://github.blog/ai-and-ml/feed/",
+        name: "GitHub Blog",
+        // Category feeds redirect here without their pagination parameters.
+        // Keep the existing IDs so saved digests still resolve their links.
+        feedUrl: "https://blog.github.com/feed/",
         idPrefix: "github-ai-ml:",
-    },
-    {
-        key: "github-security",
-        name: "GitHub Security",
-        feedUrl: "https://github.blog/security/feed/",
-        idPrefix: "github-security:",
     },
     {
         key: "vscode",

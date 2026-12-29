@@ -16,14 +16,15 @@ const candidates = scopeCandidates(entries, scope);
 const ids = candidates.map((entry) => entry.id);
 const markdown = "## GitHub Changelog\n- [New](article:new)\n## GitHub Next\n- [Next](article:next)";
 
-async function renderWithState(state) {
+async function renderWithState(state, listeners = new Map()) {
     const script = renderPage().match(/<script>([\s\S]*?)<\/script>/)[1];
-    const elements = new Map(["app", "status", "pos", "btnPrev", "btnSummary", "btnNext", "btnDiscuss", "btnMark", "toast"]
+    const elements = new Map(["app", "status", "pos", "btnPrev", "btnSummary", "btnNext", "btnDiscuss", "btnMark", "toast",
+        "coverage", "coverage-errors"]
         .map((id) => [id, { innerHTML: "", textContent: "", disabled: false, style: {} }]));
     const document = {
         getElementById: (id) => elements.get(id),
         querySelector: () => ({ scrollTop: 0 }),
-        addEventListener: () => {},
+        addEventListener: (event, handler) => listeners.set(event, handler),
     };
     const fetch = async () => ({ ok: true, json: async () => state });
     const run = new Function("document", "fetch", "URL", "setTimeout", "clearTimeout", script);
@@ -255,12 +256,25 @@ test("load failures show an error instead of reporting a successful refresh", as
     assert.match(script, /if \(loadError\) return/);
 });
 
-test("partial coverage warnings retain the interactive reader controls", () => {
+test("coverage details stay out of the article and close on navigation", async () => {
     const html = renderPage();
-    assert.match(html, /Coverage incomplete/);
-    assert.match(html, /data-act="goarticles"/);
-    assert.match(html, /data-act="next"/);
-    assert.match(html, /data-act="discuss"/);
-    assert.match(html, /role="alert"/);
-    assert.match(html, /Retry/);
+    assert.match(html, /<details class="coverage" id="coverage" hidden>\s*<summary>Coverage incomplete<\/summary>/);
+    const listeners = new Map();
+    const elements = await renderWithState({
+        status: { feedErrors: [{ source: "GitHub Blog", message: "Page 2 <missing>" }] },
+        summary: { valid: true, markdown, includedCount: 1 },
+        articles: [{ ...entries[1], title: "Test article", link: "https://example.com/article" }],
+    }, listeners);
+    const coverage = elements.get("coverage");
+    assert.equal(coverage.hidden, false);
+    assert.match(elements.get("coverage-errors").innerHTML, /GitHub Blog: Page 2 &lt;missing&gt;/);
+    coverage.open = true;
+    listeners.get("keydown")({ key: "ArrowRight" });
+    assert.equal(coverage.open, false);
+    assert.equal(elements.get("pos").textContent, "1/1");
+    assert.match(elements.get("app").innerHTML, /Test article/);
+    assert.doesNotMatch(elements.get("app").innerHTML, /Coverage incomplete|Page 2/);
+
+    const healthy = await renderWithState({ status: { feedErrors: [] }, articles: [] });
+    assert.equal(healthy.get("coverage").hidden, true);
 });
