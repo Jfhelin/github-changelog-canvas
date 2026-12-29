@@ -55,9 +55,14 @@ behavior.
 Feed pagination follows the requested or saved summary start, so busy weeks are
 not limited to three pages. Requests time out after 20 seconds. An unavailable
 source no longer blocks healthy feeds: the reader and status actions disclose
-source and later-page errors as **Coverage incomplete**. If every source fails,
+source and later-page errors under **Coverage incomplete**, a collapsed
+disclosure in the canvas header. It closes when you change articles. If every source fails,
 the reader displays an explicit error and Retry control. Read markers are not
 changed by feed failures.
+
+GitHub Blog articles, including AI & ML and Security, come from the canonical
+blog RSS feed. The old category RSS URLs redirect there and drop pagination
+parameters, so requesting them separately repeats the first page.
 
 If GitHub Changelog pagination repeats the first page, fails, ends early, or
 hits its page limit before covering the requested start, the reader automatically

@@ -41,6 +41,10 @@ export function renderPage() {
   .brandrow { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
   .brand { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
   .status { color: #59636e; font-size: 12.5px; }
+  .coverage { color: #633c01; font-size: 12.5px; }
+  .coverage[open] { flex-basis: 100%; }
+  .coverage summary { cursor: pointer; }
+  .coverage ul { margin: 4px 0 0; padding-left: 20px; overflow-wrap: anywhere; }
   .navrow { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
   .pos {
     min-width: 108px; text-align: center; font-size: 12.5px; font-weight: 600;
@@ -138,6 +142,10 @@ export function renderPage() {
     <div class="brandrow">
       <span class="brand">📰 Developer News</span>
       <span class="status" id="status">Loading…</span>
+      <details class="coverage" id="coverage" hidden>
+        <summary>Coverage incomplete</summary>
+        <ul id="coverage-errors"></ul>
+      </details>
     </div>
     <div class="navrow">
       <button class="icon" data-act="summary" id="btnSummary" title="Back to summary">Summary</button>
@@ -164,6 +172,8 @@ export function renderPage() {
   var app = document.getElementById("app");
   var main = document.querySelector("main");
   var elStatus = document.getElementById("status");
+  var elCoverage = document.getElementById("coverage");
+  var elCoverageErrors = document.getElementById("coverage-errors");
   var elPos = document.getElementById("pos");
   var btnPrev = document.getElementById("btnPrev");
   var btnSummary = document.getElementById("btnSummary");
@@ -409,6 +419,12 @@ export function renderPage() {
   }
 
   function render() {
+    var errors = loadError ? [] : ((data.status && data.status.feedErrors) || []);
+    elCoverage.hidden = !errors.length;
+    if (!errors.length) elCoverage.open = false;
+    elCoverageErrors.innerHTML = errors.map(function (error) {
+      return "<li>" + esc(error.source + ": " + error.message) + "</li>";
+    }).join("");
     if (loadError) {
       elStatus.textContent = "Unable to load news";
       elPos.textContent = "";
@@ -419,16 +435,11 @@ export function renderPage() {
       return;
     }
     clampIdx(); renderHeader(); renderBody();
-    var errors = (data.status && data.status.feedErrors) || [];
-    if (errors.length) {
-      app.insertAdjacentHTML("afterbegin", '<div class="card" role="status"><strong>Coverage incomplete</strong><p>' +
-        errors.map(function (error) { return esc(error.source + ": " + error.message); }).join("<br>") +
-        "</p><p>Available sources are shown. Unavailable sources have not been marked read.</p></div>");
-    }
   }
 
   function navigateTo(nextIdx) {
     idx = nextIdx;
+    elCoverage.open = false;
     render();
     if (main) main.scrollTop = 0;
   }
